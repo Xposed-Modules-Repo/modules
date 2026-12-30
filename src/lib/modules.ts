@@ -530,22 +530,25 @@ async function restoreD1CachedRepositories (
     records.set(key, record)
   }
 
-  for (const task of tasks) {
-    const key = keysByRepo.get(task.repo.name)
-    const record = prefetchedRecords.has(task.repo.name)
-      ? prefetchedRecords.get(task.repo.name)
-      : key ? records.get(key) : null
-    if (record?.fingerprint === task.fingerprint) {
+  // Bound concurrent D1 requests while preserving inventory order for cache misses.
+  for (const batch of chunkArray(tasks, 4)) {
+    await Promise.all(batch.map(async task => {
+      const key = keysByRepo.get(task.repo.name)
+      const record = prefetchedRecords.has(task.repo.name)
+        ? prefetchedRecords.get(task.repo.name)
+        : key ? records.get(key) : null
+      if (record?.fingerprint !== task.fingerprint) {
+        hydrationTasks.push(task)
+        return
+      }
+
       console.log(`[d1-cache] Restored ${OWNER}/${task.repo.name} from D1`)
       await restoreD1CachedReadme(record)
       await restoreD1CachedReleaseHtml(record)
       await writeJson(task.dataPath, record)
       await refreshCachedModuleRecord(record, task.dataPath)
       recordsByName.set(task.repo.name, record)
-      continue
-    }
-
-    hydrationTasks.push(task)
+    }))
   }
 }
 

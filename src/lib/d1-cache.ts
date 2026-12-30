@@ -325,17 +325,12 @@ export async function deleteD1ReleaseHtmlExcept (
   await ensureD1Cache('release-html')
 
   const uniqueReleaseIds = [...new Set(keepReleaseIds.filter(Boolean))]
-  if (!uniqueReleaseIds.length) {
-    await query('release-html', 'DELETE FROM release_html WHERE repo_owner = ? AND repo_name = ?', [owner, repoName])
-    return
-  }
-
-  const placeholders = uniqueReleaseIds.map(() => '?').join(', ')
   await query(
     'release-html',
     `DELETE FROM release_html
-    WHERE repo_owner = ? AND repo_name = ? AND release_id NOT IN (${placeholders})`,
-    [owner, repoName, ...uniqueReleaseIds]
+    WHERE repo_owner = ? AND repo_name = ? AND release_id NOT IN (SELECT value FROM json_each(?))`,
+    [owner, repoName, JSON.stringify(uniqueReleaseIds)],
+    'cleanup'
   )
 }
 
@@ -348,7 +343,7 @@ async function cleanupD1Cache (namespaces?: CacheNamespace[]): Promise<void> {
     if (cleanupDone.has(cacheNamespace)) continue
     cleanupDone.add(cacheNamespace)
     await ensureD1Cache(cacheNamespace)
-    await query(cacheNamespace, `DELETE FROM ${tableName(cacheNamespace)} WHERE expires_at < ?`, [unixNow()])
+    await query(cacheNamespace, `DELETE FROM ${tableName(cacheNamespace)} WHERE expires_at < ?`, [unixNow()], 'cleanup')
     await enforceTotalBudget(cacheNamespace, cfg.maxTotalBytes)
   }
 }
@@ -496,17 +491,18 @@ async function enforceTotalBudget (cacheNamespace: CacheNamespace, maxTotalBytes
     const total = await cacheTotalBytes(cacheNamespace)
     if (total <= maxTotalBytes) return
 
-    await query(cacheNamespace, `DELETE FROM ${tableName(cacheNamespace)}
+    const result = await query(cacheNamespace, `DELETE FROM ${tableName(cacheNamespace)}
       WHERE cache_key IN (
         SELECT cache_key FROM ${tableName(cacheNamespace)}
         ORDER BY accessed_at ASC, updated_at ASC
         LIMIT 100
-      )`)
+      )`, [], 'cleanup')
+    if (!result.success) return
   }
 }
 
 async function cacheTotalBytes (cacheNamespace: CacheNamespace): Promise<number> {
-  const result = await query(cacheNamespace, `SELECT COALESCE(SUM(stored_size), 0) AS total FROM ${tableName(cacheNamespace)}`)
+  const result = await query(cacheNamespace, `SELECT COALESCE(SUM(stored_size), 0) AS total FROM ${tableName(cacheNamespace)}`, [], 'cleanup')
   const [row] = rows(result)
   return numberValue(row?.total)
 }
@@ -517,17 +513,12 @@ async function deleteByRepo (
   repoName: string,
   keepKeys: string[]
 ): Promise<void> {
-  if (!keepKeys.length) {
-    await query(cacheNamespace, `DELETE FROM ${tableName(cacheNamespace)} WHERE repo_owner = ? AND repo_name = ?`, [owner, repoName])
-    return
-  }
-
-  const placeholders = keepKeys.map(() => '?').join(', ')
   await query(
     cacheNamespace,
     `DELETE FROM ${tableName(cacheNamespace)}
-    WHERE repo_owner = ? AND repo_name = ? AND cache_key NOT IN (${placeholders})`,
-    [owner, repoName, ...keepKeys]
+    WHERE repo_owner = ? AND repo_name = ? AND cache_key NOT IN (SELECT value FROM json_each(?))`,
+    [owner, repoName, JSON.stringify(keepKeys)],
+    'cleanup'
   )
 }
 
@@ -537,24 +528,20 @@ async function deleteByKeyRange (
   upperBound: string,
   keepKeys: string[]
 ): Promise<void> {
-  if (!keepKeys.length) {
-    await query(cacheNamespace, `DELETE FROM ${tableName(cacheNamespace)} WHERE cache_key >= ? AND cache_key < ?`, [keyPrefix, upperBound])
-    return
-  }
-
-  const placeholders = keepKeys.map(() => '?').join(', ')
   await query(
     cacheNamespace,
     `DELETE FROM ${tableName(cacheNamespace)}
-    WHERE cache_key >= ? AND cache_key < ? AND cache_key NOT IN (${placeholders})`,
-    [keyPrefix, upperBound, ...keepKeys]
+    WHERE cache_key >= ? AND cache_key < ? AND cache_key NOT IN (SELECT value FROM json_each(?))`,
+    [keyPrefix, upperBound, JSON.stringify(keepKeys)],
+    'cleanup'
   )
 }
 
 async function query (
   cacheNamespace: CacheNamespace,
   sql: string,
-  params: unknown[] = []
+  params: unknown[] = [],
+  mode: 'normal' | 'cleanup' = 'normal'
 ): Promise<D1QueryResult> {
   const cfg = config()
   if (!cfg) return { success: false, results: [] }
@@ -579,6 +566,10 @@ async function query (
     }
     return result
   } catch (error) {
+    if (mode === 'cleanup') {
+      console.warn(`[d1-cache] Skipping ${cacheNamespace} cleanup: ${(error as Error).message}`)
+      return { success: false, results: [] }
+    }
     console.warn(`[d1-cache] Query failed; disabling D1 cache for this build: ${(error as Error).message}`)
     disabledForBuild = true
     return { success: false, results: [] }
